@@ -11,3 +11,6 @@ git clone --depth 1 https://github.com/vernesong/OpenClash.git package/luci-app-
 
 # Tailscale LuCI
 git clone https://github.com/Tokisaki-Galaxy/luci-app-tailscale-community.git package/otherapp/luci-app-tailscale-community
+
+# Disable Rust CI LLVM download (expired CI artifacts return 404)
+find feeds/ -path "*/lang/rust/Makefile" -exec sed -i 's/--set=llvm.download-ci-llvm=true/--set=llvm.download-ci-llvm=false/g' {} +
