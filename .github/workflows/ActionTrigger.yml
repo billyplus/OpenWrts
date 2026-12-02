@@ -1,25 +1,413 @@
 name: ActionTrigger
 
 env:
-  REPO_URL: https://github.com/immortalwrt/immortalwrt
-  REPO_BRANCH: openwrt-25.12
   UPLOAD_RELEASE: true
 
 on:
   workflow_dispatch:
+    inputs:
+      force:
+        description: 'Force trigger build workflows even if upstream branch has no new commits'
+        type: boolean
+        required: false
+        default: true
   schedule:
     - cron: '0 16 */7 * *'
 
 jobs:
   check:
     runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: write
 
     steps:
     - name: Checkout
       uses: actions/checkout@v7
 
-    - name: AutoTrigger
-      uses: bigbugcc/ActionBot@main
+    - name: Restore trigger state
+      id: restore-state
+      uses: actions/cache/restore@v6
+      with:
+        path: ${{ runner.temp }}/action-trigger/state.json
+        key: action-trigger-state-${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: action-trigger-state-
+
+    - name: Check upstream and trigger builds
+      id: trigger
+      uses: actions/github-script@v9
+      env:
+        FORCE_TRIGGER: ${{ github.event_name == 'workflow_dispatch' && (inputs.force == true || inputs.force == 'true') }}
+        STATE_FILE: ${{ runner.temp }}/action-trigger/state.json
+      with:
+        github-token: ${{ secrets.GITHUB_TOKEN }}
+        script: |
+          const fs = require('fs');
+          const path = require('path');
+
+          function parseYamlScalar(raw) {
+            const trimmed = raw.trim();
+            if (!trimmed) return '';
+
+            if (trimmed.startsWith("'")) {
+              let value = '';
+              for (let i = 1; i < trimmed.length; i++) {
+                if (trimmed[i] === "'") {
+                  if (trimmed[i + 1] === "'") {
+                    value += "'";
+                    i++;
+                  } else {
+                    return value;
+                  }
+                } else {
+                  value += trimmed[i];
+                }
+              }
+              return value;
+            }
+
+            if (trimmed.startsWith('"')) {
+              let end = -1;
+              for (let i = 1; i < trimmed.length; i++) {
+                if (trimmed[i] === '\\') {
+                  i++;
+                  continue;
+                }
+                if (trimmed[i] === '"') {
+                  end = i;
+                  break;
+                }
+              }
+              if (end !== -1) {
+                const quoted = trimmed.slice(0, end + 1);
+                try {
+                  return JSON.parse(quoted);
+                } catch {
+                  return quoted.slice(1, -1);
+                }
+              }
+              return trimmed.slice(1);
+            }
+
+            if (trimmed.startsWith('#')) return '';
+            return trimmed.replace(/\s+#.*$/, '').trim();
+          }
+
+          function parseWorkflowTopLevelEnv(content) {
+            const envMap = {};
+            const lines = content.replace(/\r\n?/g, '\n').split('\n');
+            let inEnv = false;
+
+            for (const line of lines) {
+              const stripped = line.trim();
+              if (!stripped || stripped.startsWith('#')) continue;
+
+              const isTopLevel = !/^\s/.test(line);
+              if (!inEnv) {
+                if (isTopLevel && /^env\s*:\s*(?:#.*)?$/.test(line)) {
+                  inEnv = true;
+                }
+                continue;
+              }
+
+              if (isTopLevel) break;
+
+              const match = line.match(/^\s+([A-Za-z_][A-Za-z0-9_-]*)\s*:\s*(.*)$/);
+              if (match) {
+                envMap[match[1]] = parseYamlScalar(match[2]);
+              }
+            }
+
+            return envMap;
+          }
+
+          function parseGitHubRepoUrl(rawUrl) {
+            const cleaned = rawUrl.trim().replace(/\.git$/i, '').replace(/\/+$/, '');
+            let match = cleaned.match(/^https?:\/\/github\.com\/([^/]+)\/([^/]+)$/i);
+            if (!match) {
+              match = cleaned.match(/^git@github\.com:([^/]+)\/([^/]+)$/i);
+            }
+            if (!match) {
+              throw new Error(`Unsupported or invalid GitHub REPO_URL: ${rawUrl}`);
+            }
+            return { owner: match[1], repo: match[2] };
+          }
+
+          function normalizeState(stateObj) {
+            const sorted = {};
+            for (const key of Object.keys(stateObj).sort()) {
+              sorted[key] = stateObj[key];
+            }
+            return sorted;
+          }
+
+          const { owner, repo } = context.repo;
+          const workspace = process.env.GITHUB_WORKSPACE || process.cwd();
+          const stateFile = process.env.STATE_FILE || '';
+          const forceTrigger = process.env.FORCE_TRIGGER === 'true';
+
+          const workflowRef = process.env.GITHUB_WORKFLOW_REF || '';
+          const workflowRefPath = workflowRef.split('@')[0];
+          const repoPrefix = `${owner}/${repo}/`;
+          const currentWorkflowPath = workflowRefPath.startsWith(repoPrefix)
+            ? workflowRefPath.slice(repoPrefix.length)
+            : '';
+
+          const rawRef = context.ref || '';
+          const dispatchRef = rawRef.startsWith('refs/heads/')
+            ? rawRef.slice('refs/heads/'.length)
+            : (context.payload?.repository?.default_branch || 'main');
+
+          let prevState = {};
+          if (stateFile && fs.existsSync(stateFile)) {
+            try {
+              const rawState = fs.readFileSync(stateFile, 'utf8').trim();
+              if (rawState) {
+                const parsed = JSON.parse(rawState);
+                if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                  prevState = parsed;
+                } else {
+                  core.warning(`Ignoring invalid trigger state in ${stateFile}: expected JSON object`);
+                }
+              }
+            } catch (err) {
+              core.warning(`Failed to parse trigger state in ${stateFile}, starting fresh: ${err.message}`);
+            }
+          }
+
+          const allWorkflows = [];
+          for (let page = 1; ; page++) {
+            const { data } = await github.rest.actions.listRepoWorkflows({
+              owner,
+              repo,
+              per_page: 100,
+              page,
+            });
+            const batch = data.workflows || [];
+            allWorkflows.push(...batch);
+            if (batch.length < 100) break;
+          }
+
+          const targets = [];
+          const upstreamLookups = new Map();
+          const activeStateKeys = new Set();
+          const failedWorkflows = [];
+          const lookupFailedKeys = new Set();
+          const failedStateKeys = new Set();
+
+          for (const wf of allWorkflows) {
+            if (wf.state !== 'active') continue;
+            const isSelf = currentWorkflowPath
+              ? wf.path === currentWorkflowPath
+              : wf.name === context.workflow;
+            if (isSelf) continue;
+
+            const wfFullPath = path.join(workspace, wf.path);
+            if (!fs.existsSync(wfFullPath)) {
+              core.warning(`Workflow file not found on disk for ${wf.name}: ${wfFullPath}`);
+              continue;
+            }
+
+            const wfEnv = parseWorkflowTopLevelEnv(fs.readFileSync(wfFullPath, 'utf8'));
+            const repoUrl = wfEnv.REPO_URL ?? wfEnv.repo_url ?? '';
+            const repoBranch = wfEnv.REPO_BRANCH ?? wfEnv.repo_branch ?? wfEnv.branch ?? '';
+            const forceActive = Number(wfEnv.force_active ?? wfEnv.FORCE_ACTIVE ?? 0);
+
+            if (forceActive === 2) {
+              core.info(`Skipping ${wf.name} (force_active=2).`);
+              continue;
+            }
+            if (forceActive !== 1 && !repoUrl) {
+              core.info(`Skipping ${wf.name} (no REPO_URL configured).`);
+              continue;
+            }
+
+            let stateKey = '';
+            if (repoUrl) {
+              try {
+                const upRepo = parseGitHubRepoUrl(repoUrl);
+                stateKey = `${upRepo.owner}/${upRepo.repo}@${repoBranch || 'default'}`;
+                activeStateKeys.add(stateKey);
+                if (!upstreamLookups.has(stateKey)) {
+                  upstreamLookups.set(stateKey, {
+                    owner: upRepo.owner,
+                    repo: upRepo.repo,
+                    branch: repoBranch,
+                  });
+                }
+              } catch (err) {
+                core.warning(`Invalid REPO_URL in ${wf.name}: ${err.message}`);
+                failedWorkflows.push(wf.name);
+                continue;
+              }
+            }
+
+            targets.push({
+              id: wf.id,
+              name: wf.name,
+              path: wf.path,
+              forceActive,
+              stateKey,
+            });
+          }
+
+          if (targets.length === 0) {
+            core.info('No target build workflows configured.');
+          }
+
+          const latestCommits = new Map();
+          for (const [stateKey, info] of upstreamLookups.entries()) {
+            try {
+              const params = {
+                owner: info.owner,
+                repo: info.repo,
+                per_page: 1,
+              };
+              if (info.branch) {
+                params.sha = info.branch;
+              }
+              const { data } = await github.rest.repos.listCommits(params);
+              const commits = data || [];
+              if (!commits.length || !commits[0].sha) {
+                throw new Error('Empty commit list returned');
+              }
+              latestCommits.set(stateKey, commits[0].sha);
+              core.info(`Upstream ${stateKey} latest commit: ${commits[0].sha}`);
+            } catch (err) {
+              core.warning(`Failed to fetch latest commit for ${stateKey}: ${err.message}`);
+              lookupFailedKeys.add(stateKey);
+              failedStateKeys.add(stateKey);
+              for (const target of targets) {
+                if (target.stateKey === stateKey) {
+                  failedWorkflows.push(target.name);
+                }
+              }
+            }
+          }
+
+          for (const target of targets) {
+            if (target.stateKey && lookupFailedKeys.has(target.stateKey)) {
+              continue;
+            }
+
+            const latestSha = target.stateKey ? latestCommits.get(target.stateKey) : '';
+            const prevSha = target.stateKey ? prevState[target.stateKey] : '';
+            const hasNewCommit = Boolean(target.stateKey && latestSha && prevSha !== latestSha);
+            const shouldTrigger = forceTrigger || target.forceActive === 1 || hasNewCommit;
+
+            if (!shouldTrigger) {
+              core.info(`Upstream unchanged for ${target.name} (${target.stateKey}: ${latestSha}), skipping.`);
+              continue;
+            }
+
+            const reason = forceTrigger
+              ? 'manual force=true'
+              : (target.forceActive === 1 ? 'force_active=1' : `commit changed (${prevSha || 'none'} -> ${latestSha})`);
+
+            try {
+              await github.rest.actions.createWorkflowDispatch({
+                owner,
+                repo,
+                workflow_id: target.id,
+                ref: dispatchRef,
+              });
+              core.info(`Dispatched ${target.name} on ref ${dispatchRef} (${reason}).`);
+            } catch (err) {
+              core.warning(`Failed to dispatch ${target.name}: ${err.message}`);
+              failedWorkflows.push(target.name);
+              if (target.stateKey) {
+                failedStateKeys.add(target.stateKey);
+              }
+            }
+          }
+
+          const nextState = { ...prevState };
+          for (const [stateKey, latestSha] of latestCommits.entries()) {
+            if (!failedStateKeys.has(stateKey)) {
+              nextState[stateKey] = latestSha;
+            }
+          }
+          if (failedWorkflows.length === 0) {
+            for (const key of Object.keys(nextState)) {
+              if (!activeStateKeys.has(key)) {
+                delete nextState[key];
+              }
+            }
+          }
+
+          const normalizedPrev = normalizeState(prevState);
+          const normalizedNext = normalizeState(nextState);
+          const stateChanged = JSON.stringify(normalizedPrev) !== JSON.stringify(normalizedNext);
+
+          if (stateChanged && stateFile) {
+            fs.mkdirSync(path.dirname(stateFile), { recursive: true });
+            fs.writeFileSync(stateFile, JSON.stringify(normalizedNext, null, 2) + '\n', 'utf8');
+            core.setOutput('state_changed', 'true');
+            core.info(`Trigger state updated at ${stateFile}.`);
+          } else {
+            core.setOutput('state_changed', 'false');
+            core.info('Trigger state unchanged.');
+          }
+
+          if (failedWorkflows.length > 0) {
+            const uniqueFailed = [...new Set(failedWorkflows)];
+            core.setFailed(`Trigger failed for workflow(s): ${uniqueFailed.join(', ')}`);
+          }
+
+    - name: Save trigger state
+      id: save-state
+      if: always() && !cancelled() && steps.trigger.outputs.state_changed == 'true'
+      uses: actions/cache/save@v6
+      with:
+        path: ${{ runner.temp }}/action-trigger/state.json
+        key: action-trigger-state-${{ github.run_id }}-${{ github.run_attempt }}
+
+    - name: Clean up old trigger state caches
+      if: always() && !cancelled() && steps.save-state.outcome == 'success'
+      uses: actions/github-script@v9
+      env:
+        CURRENT_CACHE_KEY: action-trigger-state-${{ github.run_id }}-${{ github.run_attempt }}
+      with:
+        github-token: ${{ secrets.GITHUB_TOKEN }}
+        script: |
+          const currentKey = process.env.CURRENT_CACHE_KEY || '';
+          const prefix = 'action-trigger-state-';
+          const { owner, repo } = context.repo;
+          const staleCaches = [];
+
+          for (let page = 1; ; page++) {
+            const { data } = await github.rest.actions.getActionsCacheList({
+              owner,
+              repo,
+              key: prefix,
+              per_page: 100,
+              page,
+            });
+            const batch = data.actions_caches || [];
+            for (const entry of batch) {
+              if (entry.key && entry.key.startsWith(prefix) && entry.key !== currentKey) {
+                staleCaches.push(entry);
+              }
+            }
+            if (batch.length < 100) break;
+          }
+
+          for (const entry of staleCaches) {
+            try {
+              await github.rest.actions.deleteActionsCacheById({
+                owner,
+                repo,
+                cache_id: entry.id,
+              });
+              core.info(`Deleted old trigger state cache: ${entry.key} (id: ${entry.id})`);
+            } catch (err) {
+              if (err.status === 404) {
+                core.info(`Trigger state cache ${entry.key} (id: ${entry.id}) already deleted.`);
+              } else {
+                core.warning(`Failed to delete trigger state cache ${entry.key} (id: ${entry.id}): ${err.message}`);
+              }
+            }
+          }
 
     - name: Delete workflow runs
       uses: bigbugcc/delete-workflow-runs@main
