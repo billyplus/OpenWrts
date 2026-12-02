@@ -7,7 +7,7 @@ on:
 env:
   OPNAME: 'R66S'
   REPO_URL: https://github.com/immortalwrt/immortalwrt
-  REPO_BRANCH: openwrt-24.10
+  REPO_BRANCH: openwrt-25.12
   FEEDS_CONF: feeds.conf.default
   EXTERNAL_FILE: configs/luci/Standard.config
   CONFIG_FILE: configs/Rockchip.config
@@ -91,7 +91,7 @@ jobs:
       uses: stupidloud/cachewrtbuild@main
       with:
           ccache: 'true'
-          mixkey: 'armv8'
+          mixkey: 'armv8-2512'
           prefix: 'openwrt'
 
     - name: Load custom feeds
