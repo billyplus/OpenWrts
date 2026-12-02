@@ -11,3 +11,6 @@ git clone --depth 1 https://github.com/vernesong/OpenClash.git package/luci-app-
 
 rm -rf feeds/packages/lang/golang
 git clone https://github.com/kenzok8/golang -b 1.25 feeds/packages/lang/golang
+
+# Tailscale LuCI
+git clone https://github.com/Tokisaki-Galaxy/luci-app-tailscale-community.git package/otherapp/luci-app-tailscale-community
